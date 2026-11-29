@@ -2,7 +2,7 @@
 (function() {
     'use strict';
 
-    const PANEL_VERSION = '6.2.1';
+    const PANEL_VERSION = '6.2.2';
     const ADDON_ID = 'darksad-addon-menu';
     const STORAGE_KEY = 'darksad-addon-settings-v3';
 
@@ -9538,6 +9538,8 @@ function observeChatLinks() {
                     else if (others[id]) Object.assign(others[id], o);
                     else if (o.nick !== undefined) others[id] = Object.assign({ id }, o);
                 }
+                // silnik gry przetwarza ten sam pakiet – chwilę później sprawdzamy, kogo usunął
+                scheduleOthersSync();
                 changed = true;
             }
             if (Array.isArray(data.gw2) && data.townname) {
@@ -11100,19 +11102,33 @@ function observeChatLinks() {
 
         let suppressUntil = 0;
 
+        // Zgranie listy graczy z silnikiem + przerysowanie, gdy zmienił się SKŁAD listy
+        // (porównujemy zbiór id, a nie samą liczbę – ktoś wyszedł i ktoś wszedł = też zmiana).
         let lastOthersSync = 0;
+        let othersSyncTimer = 0;
+        function othersIdsSig() {
+            return Object.keys(others).sort().join(',');
+        }
+        function syncOthersNow() {
+            lastOthersSync = Date.now();
+            if (!isOpen) return;
+            const before = othersIdsSig();
+            refreshOthersFromEngine(true);
+            if (othersIdsSig() !== before) {
+                try { renderObjects(); } catch (_) {}
+            }
+        }
+        function scheduleOthersSync() {
+            if (othersSyncTimer) return;
+            othersSyncTimer = setTimeout(() => {
+                othersSyncTimer = 0;
+                syncOthersNow();
+            }, 80);
+        }
         function watchGame() {
             checkEngineMap();
-            // gracze mogą zniknąć bez żadnego pakietu – co ~1,5 s zgrywamy listę z silnikiem
-            // i jeśli ktoś ubył, przerysowujemy mapę i panel „Gracze w pobliżu”
-            if (isOpen && Date.now() - lastOthersSync > 1500) {
-                lastOthersSync = Date.now();
-                const before = Object.keys(others).length;
-                refreshOthersFromEngine(true);
-                if (Object.keys(others).length !== before) {
-                    try { renderObjects(); } catch (_) {}
-                }
-            }
+            // gracze mogą zniknąć bez pakietu, który rozpoznajemy – co 300 ms zgrywamy listę z silnikiem
+            if (isOpen && Date.now() - lastOthersSync > 300) syncOthersNow();
             const g = findGameMiniMap();
             const shown = isShown(g);
             if (shown && g !== hiddenGameWin && Date.now() < suppressUntil) {
