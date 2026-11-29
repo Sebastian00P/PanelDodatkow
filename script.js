@@ -2,7 +2,7 @@
 (function() {
     'use strict';
 
-    const PANEL_VERSION = '6.2.0';
+    const PANEL_VERSION = '6.2.1';
     const ADDON_ID = 'darksad-addon-menu';
     const STORAGE_KEY = 'darksad-addon-settings-v3';
 
@@ -5048,7 +5048,7 @@ body.pa-theme .cll-modal #cll-message-send{color:var(--pt-text-yellow);}
             for (const id in data.other) {
                 const o = data.other[id];
                 if (!o) continue;
-                if (o.del) { delete present[id]; continue; }
+                if (o.del || o.action === 'DELETE' || o.action === 'delete') { delete present[id]; continue; }
                 // nowe pojawienie się gracza – pakiet z nickiem, a nie samo przesunięcie
                 if (o.nick === undefined || present[id]) continue;
                 present[id] = true;
@@ -9534,7 +9534,7 @@ function observeChatLinks() {
                 for (const id in data.other) {
                     const o = data.other[id];
                     if (!o) continue;
-                    if (o.del) delete others[id];
+                    if (isOtherGone(o)) delete others[id];
                     else if (others[id]) Object.assign(others[id], o);
                     else if (o.nick !== undefined) others[id] = Object.assign({ id }, o);
                 }
@@ -9710,20 +9710,35 @@ function observeChatLinks() {
             } catch (_) {}
         }
 
+        // Silnik gry jest źródłem prawdy (z niego korzysta też okno „Gracze na mapie”).
+        // Co sekundę zgrywamy z nim naszą listę: dopisujemy/aktualizujemy graczy z silnika
+        // i USUWAMY tych, których silnik już nie ma – pakiet z „del” nie zawsze przychodzi
+        // (wylogowanie, wyjście poza zasięg widzenia itp.), przez co gracze wisieli w panelu.
         let lastOthersPull = 0;
-        function refreshOthersFromEngine() {
+        function refreshOthersFromEngine(force) {
             const now = Date.now();
-            if (now - lastOthersPull < 1000) return;
+            if (!force && now - lastOthersPull < 1000) return;
             lastOthersPull = now;
             try {
                 const E = PAGE.Engine;
                 if (typeof E?.others?.check !== 'function') return;
-                const list = E.others.check() || {};
+                const list = E.others.check();
+                if (!list || typeof list !== 'object') return;
+                const alive = new Set();
                 for (const id in list) {
                     const d = list[id]?.d || list[id];
-                    if (d && d.x !== undefined) others[String(d.id ?? id)] = Object.assign({ id: String(d.id ?? id) }, d);
+                    if (!d || d.x === undefined) continue;
+                    const key = String(d.id ?? id);
+                    alive.add(key);
+                    if (others[key]) Object.assign(others[key], d);
+                    else others[key] = Object.assign({ id: key }, d);
                 }
+                for (const k in others) if (!alive.has(k)) delete others[k];
             } catch (_) {}
+        }
+
+        function isOtherGone(o) {
+            return Boolean(o.del) || o.action === 'DELETE' || o.action === 'delete';
         }
 
         // ---------- klasyfikacja ----------
@@ -9845,7 +9860,7 @@ function observeChatLinks() {
                 list.push({ id: `g${id}`, x: g.x, y: g.y, nick: g.nick, lvl: g.lvl, kind: 'grave' });
             }
             if (state.mmShowOthers) {
-                if (!Object.keys(others).length) refreshOthersFromEngine();
+                refreshOthersFromEngine();
                 for (const id in others) {
                     const o = others[id];
                     if (o.x === undefined || o.y === undefined) continue;
@@ -10428,7 +10443,7 @@ function observeChatLinks() {
 
         // ---------- gracze / pościg ----------
         function getPlayers() {
-            if (!Object.keys(others).length) refreshOthersFromEngine();
+            refreshOthersFromEngine();
             const h = heroPos();
             const out = [];
             for (const id in others) {
@@ -11085,8 +11100,19 @@ function observeChatLinks() {
 
         let suppressUntil = 0;
 
+        let lastOthersSync = 0;
         function watchGame() {
             checkEngineMap();
+            // gracze mogą zniknąć bez żadnego pakietu – co ~1,5 s zgrywamy listę z silnikiem
+            // i jeśli ktoś ubył, przerysowujemy mapę i panel „Gracze w pobliżu”
+            if (isOpen && Date.now() - lastOthersSync > 1500) {
+                lastOthersSync = Date.now();
+                const before = Object.keys(others).length;
+                refreshOthersFromEngine(true);
+                if (Object.keys(others).length !== before) {
+                    try { renderObjects(); } catch (_) {}
+                }
+            }
             const g = findGameMiniMap();
             const shown = isShown(g);
             if (shown && g !== hiddenGameWin && Date.now() < suppressUntil) {
