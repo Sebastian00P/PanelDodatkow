@@ -2,7 +2,7 @@
 (function() {
     'use strict';
 
-    const PANEL_VERSION = '6.2.2';
+    const PANEL_VERSION = '6.2.3';
     const ADDON_ID = 'darksad-addon-menu';
     const STORAGE_KEY = 'darksad-addon-settings-v3';
 
@@ -1397,6 +1397,13 @@ div[data-chat-message-id] a {
       pointer-events: none;
     }
     .pa-mm-obj.pa-mm-anim { transition: transform .45s linear; }
+    .pa-mm-obj.pa-mm-quest { overflow: visible; }
+    .pa-mm-obj.pa-mm-quest:not(.pa-mm-pulse)::after {
+        content: '?'; position: absolute; left: 50%; bottom: 100%; transform: translateX(-50%);
+        font: bold 11px/1 Arial, sans-serif; color: #ffd700; pointer-events: none;
+        text-shadow: 0 0 2px #000, 0 0 2px #000, 1px 1px 0 #000, -1px -1px 0 #000;
+    }
+    .pa-mm-obj.pa-mm-quest-daily:not(.pa-mm-pulse)::after { color: #4fc3ff; }
     .pa-mm-obj.pa-mm-grave { box-shadow: 0 0 0 1.5px #000, 0 0 4px rgba(0,0,0,.8); }
     .pa-mm-obj.pa-mm-mob { box-shadow: 0 0 0 1px rgba(255,255,255,.85), 0 0 0 2px rgba(0,0,0,.5); }
     .pa-mm-obj.pa-mm-gw { border-radius: 3px; box-shadow: 0 0 0 1px rgba(255,255,255,.35); }
@@ -9451,7 +9458,10 @@ function observeChatLinks() {
             else if (typeof n.icon === 'string') icon = n.icon;
             else if (tpl?.icon) icon = tpl.icon;
             if (icon) out.icon = icon;
-            set('quest', n.hasOnetimeQuest || n.hasDailyQuest || undefined);
+            // znacznik questa – ustawiamy także „brak”, żeby po oddaniu questa pytajnik znikał
+            if (n.hasOnetimeQuest !== undefined || n.hasDailyQuest !== undefined) {
+                out.quest = n.hasOnetimeQuest ? 'once' : (n.hasDailyQuest ? 'daily' : '');
+            }
             if (tpl?.isIconInvisible || n.isIconInvisible) out.invisible = true;
             if (tpl?.isHeroFromEvent || n.isHeroFromEvent) out.event = true;
             return out;
@@ -9852,7 +9862,7 @@ function observeChatLinks() {
                 if (kind === 'gw' && gws.some((g) => Math.abs(g.x - n.x) <= 1.5 && Math.abs(g.y - n.y) <= 1.5)) continue;
                 if (kind === 'mob' && !state.mmShowMobs) continue;
                 if (kind === 'npc' && !state.mmShowNpcs) continue;
-                list.push({ id: `n${id}`, x: n.x, y: n.y, nick: n.nick || '', lvl: n.lvl, grp: n.grp, kind });
+                list.push({ id: `n${id}`, x: n.x, y: n.y, nick: n.nick || '', lvl: n.lvl, grp: n.grp, kind, quest: n.quest || '' });
             }
             const nowSec = Date.now() / 1000;
             for (const id in graves) {
@@ -10971,7 +10981,7 @@ function observeChatLinks() {
                 const key = o.id || `${o.kind}-${o.x}-${o.y}`;
                 seen.add(key);
                 let d = objEls.get(key);
-                const cls = `pa-mm-obj pa-mm-${o.kind}${o.player ? ' pa-mm-player' : ''}${PULSE[o.kind] || o.suspect ? ' pa-mm-pulse' : ''}${o.suspect ? ' pa-mm-suspect' : ''}`;
+                const cls = `pa-mm-obj pa-mm-${o.kind}${o.player ? ' pa-mm-player' : ''}${PULSE[o.kind] || o.suspect ? ' pa-mm-pulse' : ''}${o.suspect ? ' pa-mm-suspect' : ''}${o.quest ? ` pa-mm-quest pa-mm-quest-${o.quest}` : ''}`;
                 let fresh = false;
                 if (!d) {
                     d = document.createElement('div');
