@@ -2,7 +2,7 @@
 (function() {
     'use strict';
 
-    const PANEL_VERSION = '6.2.3';
+    const PANEL_VERSION = '6.2.4';
     const ADDON_ID = 'darksad-addon-menu';
     const STORAGE_KEY = 'darksad-addon-settings-v3';
 
@@ -87,7 +87,10 @@
         eaSound: false,              // powiadomienie dźwiękowe
         eaSoundId: 'sword',
         eaSoundVol: 70,
-        eaToast: true,               // sortowanie postaci w oknie przelogowywania: none / desc / asc
+        eaToast: true,
+        // łączenie przedmiotów po wyjęciu z depozytu
+        mgEnabled: false,
+        mgToast: true,               // sortowanie postaci w oknie przelogowywania: none / desc / asc
         lcPulse: true,
         lcFx: 'rays',                 // rodzaj efektu legendy
         lcFxScope: 'game',            // zasięg efektu: 'game' = okno gry (#GAME_CANVAS), 'page' = całe okno przeglądarki
@@ -116,6 +119,7 @@
         'themeAccent', 'themeGlass',
         'ptEnabled', 'ptPreset', 'ptCustom', 'ptShWin', 'ptShBtn', 'ptShFrame', 'ptShTips',
         'lcEnabled', 'lcPulse', 'lcFx', 'lcFxScope', 'ucEnabled', 'ltEnabled', 'acEnabled', 'acShowDone', 'acSort', 'eaEnabled', 'eaToast', 'eaSound', 'eaSoundId', 'eaSoundVol',
+        'mgEnabled', 'mgToast',
     ];
 
     function loadSettings() {
@@ -133,6 +137,7 @@
             if (!state.ptCustom || typeof state.ptCustom !== 'object') state.ptCustom = {};
             if (!state.mmColors || typeof state.mmColors !== 'object' || Array.isArray(state.mmColors)) state.mmColors = {};
             state.lcPulse = saved.lcPulse !== false;
+            state.mgToast = saved.mgToast !== false;
             state.mmShowOthers = saved.mmShowOthers !== false;
             state.mmShowMobs = saved.mmShowMobs !== false;
             state.mmShowNpcs = saved.mmShowNpcs !== false;
@@ -5448,6 +5453,19 @@ body.pa-theme .cll-modal #cll-message-send{color:var(--pt-text-yellow);}
               <p class="pa-hint">Gra pokazuje aktywności tylko postaci z aktualnego świata. Postacie z innych światów dostaną kółko, gdy wejdziesz na ich świat (dane z dzisiaj są zapamiętywane).</p>`,
         },
         {
+            key: 'itemmerge',
+            stateKey: 'mgEnabled',
+            icon: '🧲',
+            name: 'Łączenie przedmiotów',
+            tag: 'Ekwipunek',
+            isNew: true,
+            desc: 'Gdy wyjmiesz z depozytu przedmiot, który można dzielić (np. mikstury, strzały, waluty), a w torbach masz już taki sam niepełny stos, dodatek od razu dokłada go do tego stosu – tak jakbyś przeciągnął go ręcznie.',
+            settings: () => `
+              <label class="pa-check"><input type="checkbox" data-pa-opt="mgToast"> Pokazuj komunikat po połączeniu</label>
+              <div class="pa-row"><button type="button" class="pa-btn" data-pa-action="mg-all">🧲 Połącz teraz wszystkie takie same stosy w torbach</button></div>
+              <p class="pa-hint">Łączone są tylko identyczne przedmioty (ten sam przedmiot i te same właściwości, np. związanie). Gdy stos jest pełny, reszta trafia do kolejnego niepełnego stosu albo zostaje osobno.</p>`,
+        },
+        {
             key: 'loottime',
             stateKey: 'ltEnabled',
             icon: '🕒',
@@ -6200,6 +6218,10 @@ body.pa-theme .cll-modal #cll-message-send{color:var(--pt-text-yellow);}
             lootTime.setEnabled(on);
             showToast(on ? 'Godzina zdobycia włączona' : 'Godzina zdobycia wyłączona');
         },
+        itemmerge(on) {
+            itemMerge.setEnabled(on);
+            showToast(on ? 'Łączenie przedmiotów włączone' : 'Łączenie przedmiotów wyłączone');
+        },
         enemyalert(on) {
             enemyAlert.setEnabled(on);
             showToast(on ? 'Wróg na mapie włączony' : 'Wróg na mapie wyłączony');
@@ -6390,6 +6412,7 @@ body.pa-theme .cll-modal #cll-message-send{color:var(--pt-text-yellow);}
                 if (name === 'who-reset') whoResize.reset();
                 if (name === 'mm-reset-pos') miniMap.resetPosition();
                 if (name === 'ea-test') enemyAlert.playSound(enemyAlert.soundId());
+                if (name === 'mg-all') itemMerge.mergeAll();
                 if (name === 'lc-test') {
                     if (!state.lcEnabled) showToast('Najpierw włącz dodatek „Szansa na łup”');
                     else if (!state.lcPulse) showToast('Najpierw zaznacz „Efekt legendy”');
@@ -7923,6 +7946,251 @@ function observeChatLinks() {
         }
 
         return { on, onAny, intercept, start, send, heroId, heroLvl, isRelogging, isHooked: () => hooked };
+    })();
+
+    // --- Łączenie przedmiotów: po wyjęciu z depozytu dokłada przedmiot do takiego samego stosu w torbach ---
+    const itemMerge = (function () {
+        const DEPO_LOCS = ['d'];          // depozyt
+        const DEPO_WINDOW = 10000;        // ms po aktywności depozytu, w których nowy przedmiot w torbie liczy się jako wyjęty
+        const items = {};                 // id -> {id, loc, x, y, st, tpl, stat, name}
+        const queue = [];                 // id przedmiotów do dołożenia
+        let lastDepoAt = 0;
+        let busy = false;
+        let waiter = null;                // {ids:Set, resolve}
+        let failToastAt = 0;
+
+        function parseStat(stat) {
+            const out = {};
+            String(stat || '').split(';').forEach((part) => {
+                if (!part) return;
+                const i = part.indexOf('=');
+                if (i < 0) out[part] = true;
+                else out[part.slice(0, i)] = part.slice(i + 1);
+            });
+            return out;
+        }
+
+        function qtyField(stats) {
+            if (stats.amount !== undefined) return 'amount';
+            if (stats.ammo !== undefined) return 'ammo';
+            return '';
+        }
+
+        // dane przedmiotu: z naszych pakietów, awaryjnie z magazynu gry
+        function readEngineItem(id) {
+            try {
+                const it = PAGE.Engine?.items?.getItemById?.(id) || PAGE.g?.item?.[id];
+                if (!it) return null;
+                const d = it.d && typeof it.d === 'object' ? it.d : it;
+                return { id: Number(id), loc: d.loc ?? it.loc, x: d.x ?? it.x, y: d.y ?? it.y, st: d.st ?? it.st, tpl: d.tpl ?? it.tpl, stat: d.stat ?? it.stat, name: d.name ?? it.name };
+            } catch (_) {
+                return null;
+            }
+        }
+
+        function engineBagItems() {
+            const out = [];
+            try {
+                const src = PAGE.Engine?.items?.fetchLocationItems?.('g');
+                const list = Array.isArray(src) ? src : (src && typeof src === 'object' ? Object.values(src) : []);
+                list.forEach((it) => {
+                    const id = Number(it?.id ?? it?.d?.id);
+                    if (id) { const r = readEngineItem(id); if (r) out.push(r); }
+                });
+            } catch (_) {}
+            try {
+                const g = PAGE.g?.item;
+                if (!out.length && g && typeof g === 'object') {
+                    Object.keys(g).forEach((id) => {
+                        const r = readEngineItem(id);
+                        if (r && r.loc === 'g') out.push(r);
+                    });
+                }
+            } catch (_) {}
+            return out;
+        }
+
+        function info(it) {
+            if (!it) return null;
+            const stats = parseStat(it.stat);
+            const q = qtyField(stats);
+            if (!q) return null;
+            const amount = parseInt(stats[q], 10);
+            const capacity = parseInt(stats.capacity, 10);
+            const rest = String(it.stat || '').split(';').filter((p) => p && !/^(amount|ammo)=/.test(p)).sort().join(';');
+            return {
+                id: Number(it.id),
+                key: `${it.tpl ?? it.name ?? ''}|${q}|${rest}`,
+                amount: Number.isFinite(amount) ? amount : 1,
+                capacity: Number.isFinite(capacity) && capacity > 0 ? capacity : Infinity,
+                x: Number(it.x),
+                y: Number(it.y),
+                name: it.name || '',
+            };
+        }
+
+        function inBag(it) {
+            return it && it.loc === 'g' && !Number(it.st || 0) && Number.isFinite(Number(it.x)) && Number.isFinite(Number(it.y));
+        }
+
+        function bagItems() {
+            const map = {};
+            engineBagItems().forEach((it) => { map[it.id] = it; });
+            Object.values(items).forEach((it) => { map[it.id] = Object.assign({}, map[it.id], it); });
+            return Object.values(map).filter(inBag);
+        }
+
+        function getItem(id) {
+            return items[id] || readEngineItem(id);
+        }
+
+        function depoOpen() {
+            if (Date.now() - lastDepoAt < DEPO_WINDOW) return true;
+            try {
+                return Boolean(document.querySelector('.depo-window, .depo-wnd, .window-depo, #depo:not([style*="display: none"])'));
+            } catch (_) {
+                return false;
+            }
+        }
+
+        function onPacket(data) {
+            if (data.depo !== undefined) lastDepoAt = Date.now();
+            const pack = data.item;
+            if (!pack || typeof pack !== 'object') return;
+            const touched = [];
+            Object.keys(pack).forEach((key) => {
+                const src = pack[key] || {};
+                const id = Number(src.id ?? key);
+                if (!id) return;
+                touched.push(id);
+                const prev = items[id];
+                if (src.del) { delete items[id]; return; }
+                const cur = Object.assign({ id }, prev, src);
+                items[id] = cur;
+                if (DEPO_LOCS.includes(cur.loc)) lastDepoAt = Date.now();
+                if (!state.mgEnabled || cur.loc !== 'g') return;
+                const fromDepo = prev ? DEPO_LOCS.includes(prev.loc) : depoOpen();
+                if (fromDepo && info(cur)) enqueue(id);
+            });
+            if (waiter && touched.some((id) => waiter.ids.has(id))) {
+                const w = waiter;
+                waiter = null;
+                setTimeout(w.resolve, 50);
+            }
+        }
+
+        function enqueue(id) {
+            if (!queue.includes(id)) queue.push(id);
+            // chwila na resztę pakietów (np. kilka przedmiotów naraz)
+            setTimeout(run, 250);
+        }
+
+        function waitFor(ids, ms) {
+            return new Promise((resolve) => {
+                const w = { ids: new Set(ids), resolve };
+                waiter = w;
+                setTimeout(() => { if (waiter === w) waiter = null; resolve(); }, ms);
+            });
+        }
+
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+        // przenosi source na stos target (gra łączy takie same przedmioty); zwraca true, gdy coś się zmieniło
+        async function moveOnto(source, target) {
+            const before = { s: source.amount, t: target.amount };
+            const q = `moveitem&id=${source.id}&st=0&x=${target.x}&y=${target.y}`;
+            if (typeof PAGE._g === 'function') PAGE._g(q);
+            else if (!net.send(q)) return false;
+            await waitFor([source.id, target.id], 2500);
+            const s = info(getItem(source.id));
+            const t = info(getItem(target.id));
+            const srcGone = !items[source.id] && !getItem(source.id);
+            if (srcGone || (t && t.amount > before.t) || (s && s.amount < before.s)) return true;
+            return false;
+        }
+
+        function pickTarget(src, list) {
+            return list
+                .filter((x) => x.id !== src.id && x.key === src.key && x.amount < x.capacity)
+                .sort((a, b) => b.amount - a.amount)[0] || null;
+        }
+
+        // dokłada jeden przedmiot do innych takich samych stosów
+        async function mergeOne(id) {
+            let merged = false;
+            for (let guard = 0; guard < 8; guard++) {
+                const it = getItem(id);
+                if (!inBag(it)) break;
+                const src = info(it);
+                if (!src || src.amount >= src.capacity) break;
+                const target = pickTarget(src, bagItems().map(info).filter(Boolean));
+                if (!target) break;
+                const ok = await moveOnto(src, target);
+                if (!ok) { reportFail(src.name); break; }
+                merged = true;
+                if (state.mgToast) showToast(`Połączono: ${src.name || 'przedmiot'} (+${src.amount})`);
+                await sleep(300);
+            }
+            return merged;
+        }
+
+        function reportFail(name) {
+            if (Date.now() - failToastAt < 15000) return;
+            failToastAt = Date.now();
+            showToast(`Nie udało się połączyć: ${name || 'przedmiot'}`);
+        }
+
+        async function run() {
+            if (busy) return;
+            busy = true;
+            try {
+                while (queue.length && state.mgEnabled) {
+                    const id = queue.shift();
+                    await mergeOne(id);
+                }
+            } catch (error) {
+                console.warn('[darksad-addon] Łączenie przedmiotów', error);
+            } finally {
+                busy = false;
+            }
+        }
+
+        // ręcznie: łączy wszystkie niepełne, takie same stosy w torbach
+        async function mergeAll() {
+            if (busy) { showToast('Łączenie już trwa…'); return; }
+            busy = true;
+            let count = 0;
+            try {
+                for (let guard = 0; guard < 60; guard++) {
+                    const list = bagItems().map(info).filter(Boolean);
+                    const groups = {};
+                    list.forEach((x) => { if (x.amount < x.capacity) (groups[x.key] = groups[x.key] || []).push(x); });
+                    const group = Object.values(groups).find((g) => g.length > 1);
+                    if (!group) break;
+                    group.sort((a, b) => b.amount - a.amount);
+                    const target = group[0];
+                    const source = group[group.length - 1];
+                    const ok = await moveOnto(source, target);
+                    if (!ok) { reportFail(source.name); break; }
+                    count++;
+                    await sleep(300);
+                }
+            } catch (error) {
+                console.warn('[darksad-addon] Łączenie przedmiotów', error);
+            } finally {
+                busy = false;
+            }
+            showToast(count ? `Połączono stosy przedmiotów (${count})` : 'Nie ma czego łączyć');
+        }
+
+        function setEnabled(on) {
+            if (!on) queue.length = 0;
+        }
+
+        // podsłuch od razu, żeby złapać przedmioty z pakietu startowego
+        net.onAny(onPacket);
+
+        return { setEnabled, mergeAll };
     })();
 
     function escapeHtmlPa(v) {
