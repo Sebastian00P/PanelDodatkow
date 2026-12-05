@@ -1225,7 +1225,7 @@ div[data-chat-message-id] a {
       color: var(--pa-text);
       user-select: none;
     }
-    .pa-mm.pa-mm-fixed { position: fixed; z-index: 2147483400; }
+    .pa-mm.pa-mm-fixed { position: fixed; z-index: 10; }
     /* mapa + lista graczy w jednym panelu, z rozmyciem tła */
     .pa-mm.pa-visible {
       display: flex;
